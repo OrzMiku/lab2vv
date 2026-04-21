@@ -1,5 +1,7 @@
+#include <limits.h>
 #include <math.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,7 +13,7 @@
 #include "stb/stb_image_write.h"
 
 // === macros ===
-#define NORMAL_STRENGTH 1.0
+#define NORMAL_STRENGTH 1.0f
 
 // === structs ===
 typedef struct {
@@ -35,20 +37,29 @@ typedef enum {
 // === function declarations ===
 void print_usage(const char *argv0);
 ConversionMode parse_mode(const char *mode_str);
+bool parse_strength(const char *strength_str, float *strength);
+bool parse_scale(const char *scale_str, int *scale);
 bool labpbr_to_vv(const char *src_path, const char *dst_path,
-                  const ConversionMode mode);
+                  const ConversionMode mode, const float strength,
+                  const int scale);
 bool labpbr_s_to_mers(const char *src_path, const char *dst_path);
-bool labpbr_height_to_normal(const char *src_path, const char *dst_path);
 bool load_rgba(const char *path, ImageRGBA *image);
 void free_rgba(ImageRGBA *image);
 bool save_image(const char *path, const int w, const int h, const int channels,
                 const unsigned char *pixels);
 float get_height(const ImageRGBA *image, int x, int y);
 void normalize(Normal *normal);
+bool upscale(const ImageRGBA *src_image, ImageRGBA *dist_image, size_t factor);
+bool labpbr_height_to_normal_scaled(const char *src_path, const char *dst_path,
+                                    const float strength, const int scale);
 
 int main(int argc, char **argv) {
-  if (argc != 4 || strcmp(argv[1], "-h") == 0 ||
-      strcmp(argv[1], "--help") == 0) {
+  float strength = NORMAL_STRENGTH;
+  int scale = 1;
+
+  if ((argc >= 2 &&
+       (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) ||
+      argc < 4) {
     print_usage(argv[0]);
     return 1;
   }
@@ -60,8 +71,18 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  if (argc >= 5 && !parse_strength(argv[4], &strength)) {
+    print_usage(argv[0]);
+    return 1;
+  }
+
+  if (argc >= 6 && !parse_scale(argv[5], &scale)) {
+    print_usage(argv[0]);
+    return 1;
+  }
+
   // convert
-  if (labpbr_to_vv(argv[1], argv[2], mode)) {
+  if (labpbr_to_vv(argv[1], argv[2], mode, strength, scale)) {
     fprintf(stdout, "success: '%s' -> '%s'\n", argv[1], argv[2]);
   } else {
     fprintf(stderr, "conversion failed for '%s' -> '%s'\n", argv[1], argv[2]);
@@ -71,9 +92,13 @@ int main(int argc, char **argv) {
 }
 
 void print_usage(const char *argv0) {
-  fprintf(stderr, "usage: %s <src_path> <dst_path> <mode>\n", argv0);
+  fprintf(stderr, "usage: %s <src_path> <dst_path> <mode> [...args]\n", argv0);
   fprintf(stderr, "modes: \n");
   fprintf(stderr, " normal-from-height  convert labpbr height to vv normal\n");
+  fprintf(stderr, "  args: \n");
+  fprintf(stderr, "   - strength: positive float, default is %.3f\n",
+          NORMAL_STRENGTH);
+  fprintf(stderr, "   - scale:    positive integer, default is 1\n");
   fprintf(stderr, " mers                convert labpbr _s to vv mers\n");
 }
 
@@ -88,13 +113,40 @@ ConversionMode parse_mode(const char *mode_str) {
   };
 }
 
+bool parse_strength(const char *strength_str, float *strength) {
+  char *end = NULL;
+  float value = strtof(strength_str, &end);
+  if (strength_str[0] == '\0' || end == strength_str || *end != '\0' ||
+      value <= 0.0f) {
+    fprintf(stderr, "invalid strength: %s\n", strength_str);
+    return false;
+  }
+
+  *strength = value;
+  return true;
+}
+
+bool parse_scale(const char *scale_str, int *scale) {
+  char *end = NULL;
+  long value = strtol(scale_str, &end, 10);
+  if (scale_str[0] == '\0' || end == scale_str || *end != '\0' || value < 1 ||
+      value > INT_MAX) {
+    fprintf(stderr, "invalid scale: %s\n", scale_str);
+    return false;
+  }
+
+  *scale = (int)value;
+  return true;
+}
+
 bool labpbr_to_vv(const char *src_path, const char *dst_path,
-                  const ConversionMode mode) {
+                  const ConversionMode mode, const float strength,
+                  const int scale) {
   switch (mode) {
   case MODE_MERS:
     return labpbr_s_to_mers(src_path, dst_path);
   case MODE_NORMAL_FROM_HEIGHT:
-    return labpbr_height_to_normal(src_path, dst_path);
+    return labpbr_height_to_normal_scaled(src_path, dst_path, strength, scale);
   default:
     return false;
   }
@@ -145,8 +197,11 @@ bool labpbr_s_to_mers(const char *src_path, const char *dst_path) {
   return ok;
 }
 
-bool labpbr_height_to_normal(const char *src_path, const char *dst_path) {
+bool labpbr_height_to_normal_scaled(const char *src_path, const char *dst_path,
+                                    const float strength, const int scale) {
   ImageRGBA src_image = {0, 0, NULL};
+  ImageRGBA src_image_scaled = {0, 0, NULL};
+  const ImageRGBA *working_image = &src_image;
   unsigned char *dst_image = NULL;
   size_t pixel_count = 0;
   int ok = 0;
@@ -157,39 +212,64 @@ bool labpbr_height_to_normal(const char *src_path, const char *dst_path) {
     return false;
   }
 
+  if (scale > 1) {
+    if (!upscale(&src_image, &src_image_scaled, (size_t)scale)) {
+      fprintf(stderr, "failed to upscale %s\n", src_path);
+      free_rgba(&src_image);
+      return false;
+    }
+    working_image = &src_image_scaled;
+  }
+
   // conversion
-  pixel_count = (size_t)src_image.w * (size_t)src_image.h;
+  pixel_count = (size_t)working_image->w * (size_t)working_image->h;
   dst_image = (unsigned char *)malloc(pixel_count * 4); // 4 channels
   if (!dst_image) {
     fprintf(stderr, "failed to malloc memories for %s\n", dst_path);
     free_rgba(&src_image);
+    if (working_image == &src_image_scaled) {
+      free_rgba(&src_image_scaled);
+    }
     return false;
   }
 
-  for (int y = 0; y < src_image.h; y++) {
-    for (int x = 0; x < src_image.w; x++) {
-      float hL = get_height(&src_image, x - 1, y);
-      float hR = get_height(&src_image, x + 1, y);
-      float hD = get_height(&src_image, x, y - 1);
-      float hU = get_height(&src_image, x, y + 1);
+  const float inv_255 = 1.0f / 255.0f;
+  const float sobel_scale = 1.0f / 8.0f;
+  for (int y = 0; y < working_image->h; y++) {
+    for (int x = 0; x < working_image->w; x++) {
+      float tl = get_height(working_image, x - 1, y + 1); // Top Left
+      float tc = get_height(working_image, x, y + 1);     // Top Center
+      float tr = get_height(working_image, x + 1, y + 1); // Top Right
+      float ml = get_height(working_image, x - 1, y);     // Mid Left
+      float mr = get_height(working_image, x + 1, y);     // Mid Right
+      float bl = get_height(working_image, x - 1, y - 1); // Bottom Left
+      float bc = get_height(working_image, x, y - 1);     // Bottom Center
+      float br = get_height(working_image, x + 1, y - 1); // Bottom Right
 
-      float dx = (hL - hR) * NORMAL_STRENGTH * 0.003922;
-      float dy = (hD - hU) * NORMAL_STRENGTH * 0.003922;
-      float dz = 1.0;
+      // Sobel
+      // dx = (tr + 2*mr + br) - (tl + 2*ml + bl)
+      float dx = (tl + 2.0f * ml + bl) - (tr + 2.0f * mr + br);
+      // dy = (bl + 2*bc + br) - (tl + 2*tc + tr)
+      float dy = (bl + 2.0f * bc + br) - (tl + 2.0f * tc + tr);
+      float strength_factor = strength * inv_255 * sobel_scale;
 
-      Normal normal = {dx, dy, dz};
+      float nx = dx * strength_factor;
+      float ny = dy * strength_factor;
+      float nz = 1.0f;
+
+      Normal normal = {nx, ny, nz};
       normalize(&normal);
 
-      size_t idx = ((y * src_image.w) + x) * 4;
-      dst_image[idx + 0] = (unsigned char)((normal.x * 0.5 + 0.5) * 255);
-      dst_image[idx + 1] = (unsigned char)((normal.y * 0.5 + 0.5) * 255);
-      dst_image[idx + 2] = (unsigned char)((normal.z * 0.5 + 0.5) * 255);
+      size_t idx = ((size_t)y * working_image->w + x) * 4;
+      dst_image[idx + 0] = (unsigned char)((normal.x * 0.5f + 0.5f) * 255.0f);
+      dst_image[idx + 1] = (unsigned char)((normal.y * 0.5f + 0.5f) * 255.0f);
+      dst_image[idx + 2] = (unsigned char)((normal.z * 0.5f + 0.5f) * 255.0f);
       dst_image[idx + 3] = 255;
     }
   }
 
   // save to dst_path
-  ok = save_image(dst_path, src_image.w, src_image.h, 4, dst_image);
+  ok = save_image(dst_path, working_image->w, working_image->h, 4, dst_image);
 
   if (!ok) {
     fprintf(stderr, "failed to write file %s\n", dst_path);
@@ -197,6 +277,9 @@ bool labpbr_height_to_normal(const char *src_path, const char *dst_path) {
 
   free(dst_image);
   free_rgba(&src_image);
+  if (working_image == &src_image_scaled) {
+    free_rgba(&src_image_scaled);
+  }
   return ok;
 }
 
@@ -251,4 +334,30 @@ void normalize(Normal *normal) {
   normal->x /= len;
   normal->y /= len;
   normal->z /= len;
+}
+
+bool upscale(const ImageRGBA *src_image, ImageRGBA *dst_image, size_t factor) {
+  dst_image->w = src_image->w * factor;
+  dst_image->h = src_image->h * factor;
+  dst_image->pixels = (unsigned char *)malloc(4 * dst_image->w * dst_image->h);
+  if (dst_image->pixels == NULL) {
+    fprintf(stderr, "failed to malloc memories");
+    return false;
+  }
+  for (size_t src_y = 0; src_y < src_image->h; src_y++) {
+    for (size_t src_x = 0; src_x < src_image->w; src_x++) {
+      unsigned char *src_pixel =
+          src_image->pixels + (src_y * src_image->w + src_x) * 4;
+      for (size_t dst_y = src_y * factor;
+           dst_y < src_y * factor + factor && dst_y < dst_image->h; dst_y++) {
+        for (size_t dst_x = src_x * factor;
+             dst_x < src_x * factor + factor && dst_x < dst_image->w; dst_x++) {
+          unsigned char *dst_pixel =
+              dst_image->pixels + (dst_y * dst_image->w + dst_x) * 4;
+          memcpy(dst_pixel, src_pixel, 4 * sizeof(char));
+        }
+      }
+    }
+  }
+  return true;
 }
